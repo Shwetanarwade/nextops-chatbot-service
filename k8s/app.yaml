@@ -1,0 +1,41 @@
+# IMAGE is filled in by the workflow
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: chatbot-service } # nextops-infra links this name to the Bedrock role
+---
+apiVersion: v1
+kind: Service
+metadata: { name: chatbot-service }
+spec:
+  selector: { app: chatbot-service }
+  ports: [{ port: 8000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: chatbot-service }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: chatbot-service } }
+  template:
+    metadata: { labels: { app: chatbot-service } }
+    spec:
+      serviceAccountName: chatbot-service
+      automountServiceAccountToken: false # no Kubernetes API access needed
+      enableServiceLinks: false
+      containers:
+        - name: app
+          image: IMAGE
+          ports: [{ containerPort: 8000 }]
+          env:
+            - { name: MODE, value: practice } # change to bedrock when AWS raises the limit
+            - { name: AWS_REGION, value: ap-southeast-2 }
+            - { name: MODEL_ID, value: "apac.amazon.nova-lite-v1:0" }
+            - { name: EMBED_MODEL_ID, value: "amazon.titan-embed-text-v2:0" }
+            - { name: QUERY_URL, value: "http://query-service:8000" }
+            - { name: PYTHONUNBUFFERED, value: "1" }
+          readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health, port: 8000 }, initialDelaySeconds: 15, timeoutSeconds: 3 }
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { memory: 256Mi }
+          securityContext: { allowPrivilegeEscalation: false, runAsNonRoot: true, runAsUser: 1000 }
