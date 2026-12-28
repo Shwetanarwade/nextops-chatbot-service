@@ -27,9 +27,10 @@ spec:
           image: IMAGE
           ports: [{ containerPort: 8000 }]
           env:
-            - { name: MODE, value: practice } # change to bedrock when AWS raises the limit
+            - { name: MODE, value: bedrock } # or practice: simple rules, no AI
             - { name: AWS_REGION, value: ap-southeast-2 }
-            - { name: MODEL_ID, value: "apac.amazon.nova-lite-v1:0" }
+            - { name: MODEL_ID, value: openai.gpt-oss-120b } # nextops-infra must allow it
+            - { name: SEARCH, value: words } # or meaning: uses Titan, needs its Bedrock limit raised
             - { name: EMBED_MODEL_ID, value: "amazon.titan-embed-text-v2:0" }
             - { name: QUERY_URL, value: "http://query-service:8000" }
             - { name: PYTHONUNBUFFERED, value: "1" }

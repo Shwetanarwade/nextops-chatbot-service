@@ -38,7 +38,7 @@ def chat(request: ChatRequest):
         raise HTTPException(502, "Could not read the live plant data. Please try again.")
     except Exception as error:
         print("Answer failed:", type(error).__name__, error)
-        if "Throttling" in str(error):
-            raise HTTPException(503, "AWS refused the AI call because the Bedrock limit is reached.")
+        if getattr(error, "status", None) == 429:
+            raise HTTPException(503, "The Bedrock limit is reached. Please try again later.")
         raise HTTPException(502, "The chatbot could not answer. Please try again.")
     return {"answer": answer, "notes": notes, "tools": tools, "mode": brain.MODE}

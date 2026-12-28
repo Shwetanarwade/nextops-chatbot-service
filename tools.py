@@ -4,6 +4,8 @@ import os
 import urllib.request
 from datetime import datetime, timezone
 
+from search import NOTES
+
 QUERY_URL = os.getenv("QUERY_URL", "http://query-service:8000")
 
 # The database calls every reading "pressure" and "flow_rate". This is what they mean.
@@ -21,6 +23,9 @@ READING_NAMES = {
     "COOLING-WATER-01": ("pressure_bar", "flow_rate"),
     "TRANSMISSION-01": ("voltage_kv", "power_mw"),
 }
+
+# Sent with the readings, so the model never compares a reading without its limits
+NOTE_FOR = {note.split()[0]: note for note in NOTES}
 
 
 def _get(path):
@@ -40,6 +45,7 @@ def _describe(device):
         "health": device["status"].lower(),
         "health_score": device["health_score"],
         "seconds_since_reading": max(0, round(age.total_seconds())),
+        "limits": NOTE_FOR.get(device["device_id"], "No limits in the notes."),
     }
 
 
@@ -63,7 +69,7 @@ FUNCTIONS = {"get_machine": get_machine, "list_machines": list_machines, "get_al
 
 def _spec(name, description, properties=None):
     schema = {"type": "object", "properties": properties or {}, "required": list(properties or {})}
-    return {"toolSpec": {"name": name, "description": description, "inputSchema": {"json": schema}}}
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": schema}}
 
 
 # What we tell the AI model about the tools
@@ -79,4 +85,5 @@ SPECS = [
 
 
 def run(name, arguments):
-    return FUNCTIONS[name](**arguments)
+    # The model sometimes adds an empty argument, {"": ""}. Leave it out.
+    return FUNCTIONS[name](**{key: value for key, value in arguments.items() if key})

@@ -12,7 +12,7 @@ from pathlib import Path
 NOTES = Path(__file__).with_name("notes.md").read_text(encoding="utf-8").strip().split("\n\n")
 
 
-# ---------- Way 1: practice mode, match by words (free, no AWS) ----------
+# ---------- Way 1 (SEARCH=words): match by words (free, no AWS) ----------
 
 COMMON_WORDS = set(
     "a an and are at be can do does for from get how i in is it its limit me much my of on or "
@@ -41,7 +41,7 @@ def search_by_words(question, count=3):
     return results[:count]
 
 
-# ---------- Way 2: Bedrock mode, match by meaning (Titan) ----------
+# ---------- Way 2 (SEARCH=meaning): match by meaning, using Titan on Bedrock ----------
 
 _client = None
 _note_vectors = None  # made once, then kept in memory
@@ -73,7 +73,7 @@ def search_by_meaning(question, count=3):
 
 
 def search(question):
-    if os.getenv("MODE", "practice") == "bedrock":
+    if os.getenv("SEARCH", "words") == "meaning":
         return search_by_meaning(question)
     return search_by_words(question)
 

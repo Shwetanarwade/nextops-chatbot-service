@@ -2,20 +2,28 @@
 import json
 import os
 import re
+import urllib.error
+import urllib.request
+
+import boto3
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
 
 import tools
 from search import search
 
 MODE = os.getenv("MODE", "practice")
-MODEL_ID = os.getenv("MODEL_ID", "apac.amazon.nova-lite-v1:0")
+MODEL_ID = os.getenv("MODEL_ID", "openai.gpt-oss-120b")
+REGION = os.getenv("AWS_REGION", "ap-southeast-2")
 MAX_ROUNDS = 5  # stops the model from calling tools forever
 
 RULES = """You help operators of a practice power plant. The readings are simulated.
-- For limits and what a machine does, use the notes in the question.
+- For limits and what a machine does, use the notes in the question or the limits from the tools.
+- To find machines outside their limits, check every machine from list_machines.
 - For current readings, health or alarms, always use a tool. Never guess a number.
 - If a reading is more than 120 seconds old, say that it is old.
 - If the notes and tools do not have the answer, say you don't know.
-- Answer in short, simple sentences."""
+- Answer in short, simple sentences. Plain text only, no Markdown."""
 
 
 # ---------- Practice mode: simple rules, no AI ----------
@@ -38,7 +46,7 @@ def _sentence(machine):
     readings = ", ".join(
         _reading(name, value)
         for name, value in machine.items()
-        if name not in ("machine", "health", "health_score", "seconds_since_reading", "other_readings")
+        if name not in ("machine", "health", "health_score", "seconds_since_reading", "limits", "other_readings")
     )
     return (
         f"{machine['machine']}: {readings}. Health: {machine['health']} "
@@ -71,67 +79,70 @@ def answer_with_rules(question, history):
 
 # ---------- Bedrock mode: the AI model reads the notes and uses the tools ----------
 
-_client = None
+
+class AIError(Exception):
+    def __init__(self, status, details):
+        super().__init__(f"{status} {details}")
+        self.status = status
 
 
-def _bedrock():
-    global _client
-    if _client is None:
-        import boto3
-        from botocore.config import Config
-
-        _client = boto3.client(
-            "bedrock-runtime",
-            region_name=os.getenv("AWS_REGION", "ap-southeast-2"),
-            config=Config(connect_timeout=5, read_timeout=30, retries={"total_max_attempts": 2}),
-        )
-    return _client
+_session = boto3.Session()
 
 
-def _run_tool(request):
-    """Run one tool the model asked for. Errors go back to the model, so it can explain them."""
+def ask_bedrock(messages, allow_tools=True):
+    """Send the conversation to the model on Bedrock and return its message."""
+    url = f"https://bedrock-mantle.{REGION}.api.aws/v1/chat/completions"
+    body = json.dumps({
+        "model": MODEL_ID,
+        "messages": messages,
+        "tools": tools.SPECS,
+        "tool_choice": "auto" if allow_tools else "none",
+        "max_tokens": 2000,
+        "temperature": 0,
+    }).encode()
+    # Sign the request with the pod's temporary AWS credentials (no API key needed)
+    signed = AWSRequest("POST", url, data=body, headers={"Content-Type": "application/json"})
+    SigV4Auth(_session.get_credentials().get_frozen_credentials(), "bedrock-mantle", REGION).add_auth(signed)
+    request = urllib.request.Request(url, body, dict(signed.headers))
     try:
-        result, status = tools.run(request["name"], request["input"]), "success"
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)["choices"][0]["message"]
+    except urllib.error.HTTPError as error:
+        raise AIError(error.code, error.read().decode(errors="replace")[:300]) from error
+    except OSError as error:  # no connection, or no reply in time
+        raise AIError(0, error) from error
+
+
+def _run_tool(call):
+    """Run one tool the model asked for. Errors go back to the model, so it can explain them."""
+    name = call["function"]["name"]
+    try:
+        result = tools.run(name, json.loads(call["function"]["arguments"] or "{}"))
     except Exception as error:
-        print("Tool failed:", request["name"], error)
-        result, status = "This tool failed. Live data is not available.", "error"
-    return {
-        "toolResult": {
-            "toolUseId": request["toolUseId"],
-            "content": [{"text": json.dumps(result)}],
-            "status": status,
-        }
-    }
+        print("Tool failed:", name, error)
+        result = "This tool failed. Live data is not available."
+    return {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)}
 
 
 def answer_with_ai(question, history):
     notes = [note for _, note in search(question)]
-    # The model has no memory, so we send the earlier messages again each time
-    messages = [{"role": m["role"], "content": [{"text": m["content"]}]} for m in history]
     prompt = "Notes:\n" + "\n\n".join(notes) + f"\n\nQuestion: {question}"
-    messages.append({"role": "user", "content": [{"text": prompt}]})
+    # The model has no memory, so we send the earlier messages again each time
+    messages = [{"role": "system", "content": RULES}, *history, {"role": "user", "content": prompt}]
     used = []
 
-    for _ in range(MAX_ROUNDS):
-        response = _bedrock().converse(
-            modelId=MODEL_ID,
-            system=[{"text": RULES}],
-            messages=messages,
-            toolConfig={"tools": tools.SPECS},
-            inferenceConfig={"maxTokens": 600, "temperature": 0},
-        )
-        message = response["output"]["message"]
-        requests = [block["toolUse"] for block in message["content"] if "toolUse" in block]
-        if not requests:
-            text = "".join(block.get("text", "") for block in message["content"])
-            # Nova sometimes writes its thinking down first. Do not show that part.
-            text = re.sub(r"<thinking>.*?</thinking>", "", text, flags=re.DOTALL).strip()
-            return text or "Sorry, I could not write an answer. Please ask again.", notes, used
+    for round_number in range(1, MAX_ROUNDS + 1):
+        # In the last round it must answer with what it has
+        message = ask_bedrock(messages, allow_tools=round_number < MAX_ROUNDS)
+        calls = message.get("tool_calls")
+        if not calls:
+            answer = (message.get("content") or "").strip()
+            return answer or "Sorry, I could not write an answer. Please ask again.", notes, used
 
         # The model wants live data: run the tools and send the results back
-        messages.append(message)
-        messages.append({"role": "user", "content": [_run_tool(r) for r in requests]})
-        used += [r["name"] for r in requests]
+        messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
+        messages += [_run_tool(call) for call in calls]
+        used += [call["function"]["name"] for call in calls]
 
     return "Sorry, that took too many steps. Please ask a simpler question.", notes, used
 
